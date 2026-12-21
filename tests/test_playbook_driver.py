@@ -237,7 +237,13 @@ def test_a_run_goes_through_every_stage(client, active, settings, run_db):
     assert done["summary"]["stages"]["scan"]["notes"]["address_sets_covered_by_ip_entries"] == 1
     assert done["summary"]["stages"]["web"]["notes"] == {}  # only roots were planned
     kinds = [k for k, _ in run_events(run_db, run["id"])]
-    assert kinds == ["run.started"] + ["run.stage_started"] * 5 + ["run.completed"]
+    assert kinds == (
+        ["run.started"] + ["run.stage_started"] * 5 + ["run.reconciled", "run.completed"]
+    )
+    # The first run is compared with nothing: everything it saw is new.
+    changes = done["summary"]["changes"]
+    # 2 names, 1 host, 3 services, 2 URLs
+    assert changes["against"] is None and changes["counts"]["entities"]["new"] == 8
     assert drive(settings) == 0  # nothing left to do
 
 

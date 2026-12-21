@@ -5,11 +5,14 @@
      "url": "http://203.0.113.10:8080/app/admin", "host": "www.example.com", ...}
 
 quiver-bind ran ffuf against the pinned addresses with the job's host as Host header and SNI,
-so `url` names the address; each hit is rebuilt under the job's host as a `web_endpoint`,
-served by its `service` and `on_domain` the host. Hits outside the job's base URL, about an
-address the job was not given, or not plain HTTP results, are skipped. An absolute redirect to
-another host records that host (the graph turns it into a scope suggestion when it is out of
-scope). No findings: nuclei reports issues; this maps what exists.
+so `url` names the address; each hit is rebuilt under the job's host as a `web_endpoint`
+(with the address it answered from) `on_domain` the host. No `service`: content discovery stays
+under its URL, which a URL-only scope entry may cover while the host is out of scope (a host-level
+`service` would then suggest the bare address); port_scan and http_probe record services. Hits
+outside the job's base URL, about an address the job was not given, or not plain HTTP results,
+are skipped. An absolute redirect to another host records that host (the graph turns it into a
+scope suggestion when it is out of scope). No findings: nuclei reports issues; this maps what
+exists.
 
 Recursion: a hit that is a directory (a redirect to the same path + "/" on the same host, or
 a path ending in "/") becomes a follow-up `content_discovery` job one level deeper when the
@@ -149,11 +152,6 @@ def parse(
         if f"web:{url}" not in entities:
             by_status[str(status)] = by_status.get(str(status), 0) + 1
         entities[f"web:{url}"] = endpoint
-        service_key = f"svc:{address}:{number}"
-        service = entities.setdefault(
-            service_key, Observed("service", {"ip": address, "port": number, "protocol": "tcp"})
-        )
-        links.append(Link("serves", service, endpoint))
         if domain_entity is not None:
             entities.setdefault(f"domain:{host}", domain_entity)
             links.append(Link("on_domain", endpoint, domain_entity))

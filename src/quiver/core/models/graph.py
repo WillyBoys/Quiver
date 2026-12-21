@@ -51,7 +51,10 @@ class ScopeStatus(StrEnum):
 
 
 class EntityStatus(StrEnum):
-    ACTIVE = "active"  # reconciliation (step 13) adds more
+    """Whether the latest check still finds an entity or relationship (Blueprint §8)."""
+
+    ACTIVE = "active"  # seen at its latest sighting, or not checked again since
+    MISSING = "missing"  # the same check ran again in a completed run and did not see it
 
 
 class Severity(StrEnum):
@@ -151,6 +154,11 @@ class Relationship(_Seen, IdMixin, Base):
     type: Mapped[str] = mapped_column(String(50))
     source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("entities.id"))
     target_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("entities.id"), index=True)
+    status: Mapped[EntityStatus] = mapped_column(
+        _enum(EntityStatus, "relationship_status"),
+        default=EntityStatus.ACTIVE,
+        server_default=EntityStatus.ACTIVE.value,
+    )
 
 
 class Finding(_Seen, IdMixin, Base):
@@ -176,7 +184,7 @@ class Finding(_Seen, IdMixin, Base):
 
 class Observation(IdMixin, Base):
     """One sighting of an entity, relationship, or finding: who reported it, from which job and
-    run, and what it said. Reconciliation (step 13) reads these."""
+    run, and what it said. Reconciliation (`quiver.worker.reconcile`) reads these."""
 
     __tablename__ = "observations"
     __table_args__ = (
