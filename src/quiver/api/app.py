@@ -14,6 +14,7 @@ from quiver.api import (
     jobs,
     kill_switch,
     resolutions,
+    runs,
     suggestions,
     tool_settings,
 )
@@ -67,4 +68,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(graph.router)
     app.include_router(kill_switch.router)
     app.include_router(tool_settings.router)
+    app.include_router(runs.router)
+    app.include_router(runs.settings_router)
     return app

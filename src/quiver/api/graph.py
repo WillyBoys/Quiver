@@ -1,4 +1,4 @@
-"""Knowledge graph, read-only: entities, findings, and runs (Blueprint §5.3, §10).
+"""Knowledge graph, read-only: entities and findings (Blueprint §5.3, §10). Runs: `api/runs.py`.
 
 Nothing is written over HTTP: parsers and agents record through `quiver.core.graph.record`
 in the worker. Attributes, details, and evidence come from tool output and are target-
@@ -24,9 +24,6 @@ from quiver.core.models import (
     FindingStatus,
     Observation,
     Relationship,
-    Run,
-    RunStatus,
-    RunTrigger,
     ScopeStatus,
     Severity,
 )
@@ -113,15 +110,6 @@ class FindingDetail(FindingOut):
     entity_key: str
     evidence: list[EvidenceOut]
     evidence_trust: str = UNTRUSTED
-
-
-class RunOut(OrmOut):
-    id: uuid.UUID
-    trigger: RunTrigger
-    status: RunStatus
-    started_at: datetime
-    finished_at: datetime | None
-    summary: dict
 
 
 @router.get("/entities", response_model=EntityPage)
@@ -242,12 +230,3 @@ async def get_finding(
         entity_key=entity_key,
         evidence=[EvidenceOut.model_validate(e) for e in evidence],
     )
-
-
-@router.get("/runs", response_model=list[RunOut])
-async def list_runs(engagement_id: uuid.UUID, db: DbDep, user: OperatorDep, limit: Limit = 50):
-    eng = await get_engagement_or_404(db, user, engagement_id)
-    rows = await db.scalars(
-        select(Run).where(Run.engagement_id == eng.id).order_by(Run.started_at.desc()).limit(limit)
-    )
-    return list(rows)

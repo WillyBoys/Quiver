@@ -14,6 +14,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from urllib.parse import urlsplit
 
 import idna
@@ -162,6 +163,13 @@ def _try_loose_network(value: str):
 # --- hostnames and wildcards ----------------------------------------------------------------
 
 
+@lru_cache(maxsize=65536)
+def _idna_ascii(host: str) -> str:
+    """UTS #46 + IDNA 2008 to ASCII. Cached: parsers and scope checks see the same names over
+    and over, and encoding is the slow part (errors are raised, never cached)."""
+    return idna.encode(host, uts46=True).decode("ascii")
+
+
 def normalize_hostname(value: str, mode: ScopeMode = ScopeMode.INCLUDE) -> str:
     """Lowercase, strip one trailing dot, convert Unicode labels to punycode, and validate."""
     host = value.lower()
@@ -173,7 +181,7 @@ def normalize_hostname(value: str, mode: ScopeMode = ScopeMode.INCLUDE) -> str:
     try:
         # UTS #46 mapping then IDNA 2008, so lookalike Unicode forms normalize consistently
         # and invalid internationalized names are rejected rather than passed through.
-        ascii_host = idna.encode(host, uts46=True).decode("ascii")
+        ascii_host = _idna_ascii(host)
     except idna.IDNAError as exc:
         raise ScopeValueError(f"{value} is not a valid hostname: {exc}") from exc
 

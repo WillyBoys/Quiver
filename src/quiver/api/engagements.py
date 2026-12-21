@@ -37,6 +37,7 @@ from quiver.core.policy import (
 from quiver.core.policy.tools import effective_tool_settings, validate_tool_settings
 from quiver.core.scope import ScopeKind, ScopeMode, ScopeValueError, normalize_scope_value
 from quiver.worker.registry import default_registry
+from quiver.worker.tracks.external.playbook import PLAYBOOK_SETTINGS
 
 router = APIRouter(
     prefix="/engagements", tags=["engagements"], dependencies=[Depends(require_operator)]
@@ -94,6 +95,8 @@ class EngagementUpdate(BaseModel):
     limits: dict[str, int] | None = None
     # Tool settings overrides ({tool: {setting: value}}); replaces the previous overrides.
     tool_settings: dict[str, dict[str, Any]] | None = None
+    # Baseline playbook settings overrides ({setting: value}); replaces the previous overrides.
+    playbook_settings: dict[str, Any] | None = None
 
     @field_validator("autonomy")
     @classmethod
@@ -112,6 +115,11 @@ class EngagementUpdate(BaseModel):
     def _valid_tool_settings(cls, v):
         return None if v is None else validate_tool_settings(v, default_registry())
 
+    @field_validator("playbook_settings")
+    @classmethod
+    def _valid_playbook_settings(cls, v):
+        return None if v is None else PLAYBOOK_SETTINGS.validate(v)
+
 
 class EngagementOut(OrmOut):
     id: uuid.UUID
@@ -122,6 +130,7 @@ class EngagementOut(OrmOut):
     autonomy: dict[RiskTier, Autonomy]  # effective: defaults plus overrides
     limits: dict[str, int]  # effective: defaults plus overrides
     tool_settings: dict[str, dict[str, Any]]  # effective, for every configurable tool
+    playbook_settings: dict[str, Any]  # effective
     kill_switch_at: datetime | None
     kill_switch_reason: str
     created_at: datetime
@@ -141,6 +150,11 @@ class EngagementOut(OrmOut):
     @classmethod
     def _effective_tool_settings(cls, v):
         return effective_tool_settings(v, default_registry())
+
+    @field_validator("playbook_settings", mode="before")
+    @classmethod
+    def _effective_playbook_settings(cls, v):
+        return PLAYBOOK_SETTINGS.effective(v)
 
 
 class ScopeEntryCreate(BaseModel):
@@ -378,6 +392,19 @@ async def update_engagement(
             )
         )
         eng.tool_settings = body.tool_settings
+    if body.playbook_settings is not None and body.playbook_settings != (
+        eng.playbook_settings or {}
+    ):
+        db.add(
+            Event(
+                org_id=user.org_id,
+                engagement_id=eng.id,
+                user_id=user.id,
+                kind="engagement.playbook_settings_changed",
+                payload={"before": eng.playbook_settings or {}, "after": body.playbook_settings},
+            )
+        )
+        eng.playbook_settings = body.playbook_settings
 
     try:
         await db.commit()

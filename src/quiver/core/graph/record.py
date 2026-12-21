@@ -17,12 +17,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import func, literal_column, select
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from quiver.core.graph import keys
-from quiver.core.graph.types import MAX_ATTRIBUTES, GraphRegistry, default_graph
+from quiver.core.graph.types import MAX_ATTRIBUTES, EntityType, GraphRegistry, default_graph
 from quiver.core.models import (
     Engagement,
     Entity,
@@ -48,6 +48,8 @@ MAX_EXCERPT = 8 * 1024  # bytes per evidence excerpt; longer excerpts are trunca
 MAX_TITLE = 500
 MAX_EVENT_KEYS = 50
 _TRUNCATED = "\n[… truncated]"
+# In RETURNING: whether the row was inserted (xmax is 0) rather than updated on conflict.
+_INSERTED = literal_column("(xmax = 0)").label("inserted")
 
 _SCOPE_STATUS = {
     ScopeResult.IN_SCOPE: ScopeStatus.IN_SCOPE,
@@ -258,22 +260,21 @@ async def record(
     statuses: dict[str, ScopeStatus] = {}
 
     for ent in plan.entities.values():
-        status = _scope_status(scope, ent.scope_target)
-        statuses[ent.key] = status
-        merge = registry.entity(ent.type).merge
-        entity_id, created = await _upsert_entity(
-            db, engagement_id, ent, status, run_id, now, merge
-        )
+        statuses[ent.key] = _scope_status(scope, ent.scope_target)
+    observations: list[dict] = []
+    written = await _upsert_entities(
+        db, engagement_id, list(plan.entities.values()), statuses, run_id, now, registry
+    )
+    suggested: set[str] = set()
+    for ent in plan.entities.values():
+        entity_id, created = written[ent.key]
         ids[ent.key] = entity_id
         (result.entities_created if created else result.entities_updated).append(ent.key)
-        db.add(
-            Observation(
-                engagement_id=engagement_id, entity_id=entity_id, attributes=ent.attributes, **seen
-            )
-        )
-        if status is ScopeStatus.OUT_OF_SCOPE and ent.scope_target is not None:
+        observations.append({"entity_id": entity_id, "attributes": ent.attributes})
+        if statuses[ent.key] is ScopeStatus.OUT_OF_SCOPE and ent.scope_target is not None:
             suggestion = suggestion_for(ent.scope_target)
-            if suggestion is not None:
+            if suggestion is not None and suggestion not in suggested:
+                suggested.add(suggestion)
                 await upsert_suggestion(
                     db,
                     engagement_id,
@@ -287,22 +288,22 @@ async def record(
                 )
                 result.suggestions += 1
 
-    for rel_type, src, dst in plan.links:
-        rel_id, created = await _upsert_relationship(
-            db, engagement_id, rel_type, ids[src], ids[dst], run_id, now
-        )
+    links = list(dict.fromkeys(plan.links))  # the same link twice in one call is one sighting
+    rel_ids = await _upsert_relationships(db, engagement_id, links, ids, run_id, now)
+    for link in links:
+        rel_id, created = rel_ids[link]
         if created:
             result.relationships_created += 1
         else:
             result.relationships_updated += 1
-        db.add(
-            Observation(
-                engagement_id=engagement_id,
-                relationship_id=rel_id,
-                attributes={"type": rel_type, "source": src, "target": dst},
-                **seen,
-            )
+        rel_type, src, dst = link
+        observations.append(
+            {
+                "relationship_id": rel_id,
+                "attributes": {"type": rel_type, "source": src, "target": dst},
+            }
         )
+    await _insert_observations(db, engagement_id, observations, seen)
 
     for f in plan.findings:
         entity_id = ids[f["entity_key"]]
@@ -388,6 +389,65 @@ async def _entity_status(db, entity_id) -> ScopeStatus:
     return await db.scalar(select(Entity.scope_status).where(Entity.id == entity_id))
 
 
+UPSERT_BATCH = 1000  # rows per INSERT … ON CONFLICT statement
+
+
+async def _upsert_entities(
+    db, engagement_id, ents: list[_Ent], statuses, run_id, now, registry: GraphRegistry
+) -> dict[str, tuple[uuid.UUID, bool]]:
+    """Insert or update every entity; returns key -> (id, created). Rows go in key-hash order,
+    so concurrent writers lock them in the same order. A new sighting merges its attributes
+    over the stored ones (shallow, like `EntityType.merge`: jsonb `||`)."""
+    out: dict[str, tuple[uuid.UUID, bool]] = {}
+    bulk = []
+    for ent in ents:
+        if registry.entity(ent.type).merge is EntityType.merge:
+            bulk.append(ent)
+        else:  # a type with its own merge rule: row by row
+            merge = registry.entity(ent.type).merge
+            out[ent.key] = await _upsert_entity(
+                db, engagement_id, ent, statuses[ent.key], run_id, now, merge
+            )
+    bulk.sort(key=lambda e: keys.key_hash(e.key))
+    for i in range(0, len(bulk), UPSERT_BATCH):
+        chunk = bulk[i : i + UPSERT_BATCH]
+        by_hash = {keys.key_hash(e.key): e.key for e in chunk}
+        rows = [
+            {
+                "id": uuid.uuid4(),
+                "engagement_id": engagement_id,
+                "type": ent.type,
+                "key": ent.key,
+                "key_hash": keys.key_hash(ent.key),
+                "attributes": ent.attributes,
+                "scope_status": statuses[ent.key],
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "first_seen_run_id": run_id,
+                "last_seen_run_id": run_id,
+            }
+            for ent in chunk
+        ]
+        stmt = insert(Entity)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["engagement_id", "key_hash"],
+            set_={
+                "attributes": Entity.attributes.op("||", return_type=JSONB)(
+                    stmt.excluded.attributes
+                ),
+                "scope_status": stmt.excluded.scope_status,
+                "last_seen_at": stmt.excluded.last_seen_at,
+                "last_seen_run_id": func.coalesce(
+                    stmt.excluded.last_seen_run_id, Entity.last_seen_run_id
+                ),
+            },
+        ).returning(Entity.id, Entity.key_hash, _INSERTED)
+        # executemany: compiled once and sent as batched VALUES by the driver.
+        for entity_id, key_hash, inserted in await db.execute(stmt, rows):
+            out[by_hash[key_hash]] = (entity_id, bool(inserted))
+    return out
+
+
 async def _upsert_entity(db, engagement_id, ent: _Ent, status, run_id, now, merge):
     stmt = (
         insert(Entity)
@@ -422,38 +482,61 @@ async def _upsert_entity(db, engagement_id, ent: _Ent, status, run_id, now, merg
     return row.id, False
 
 
-async def _upsert_relationship(db, engagement_id, rel_type, src_id, dst_id, run_id, now):
-    stmt = (
-        insert(Relationship)
-        .values(
-            id=uuid.uuid4(),
-            engagement_id=engagement_id,
-            type=rel_type,
-            source_id=src_id,
-            target_id=dst_id,
-            first_seen_at=now,
-            last_seen_at=now,
-            first_seen_run_id=run_id,
-            last_seen_run_id=run_id,
+async def _upsert_relationships(
+    db, engagement_id, links: list[tuple[str, str, str]], ids, run_id, now
+) -> dict[tuple[str, str, str], tuple[uuid.UUID, bool]]:
+    """Insert or refresh every relationship; returns link -> (id, created)."""
+    out: dict[tuple[str, str, str], tuple[uuid.UUID, bool]] = {}
+    ordered = sorted(links, key=lambda link: (str(ids[link[1]]), str(ids[link[2]]), link[0]))
+    for i in range(0, len(ordered), UPSERT_BATCH):
+        chunk = ordered[i : i + UPSERT_BATCH]
+        by_ids = {
+            (ids[src], ids[dst], rel_type): (rel_type, src, dst) for rel_type, src, dst in chunk
+        }
+        rows = [
+            {
+                "id": uuid.uuid4(),
+                "engagement_id": engagement_id,
+                "type": rel_type,
+                "source_id": ids[src],
+                "target_id": ids[dst],
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "first_seen_run_id": run_id,
+                "last_seen_run_id": run_id,
+            }
+            for rel_type, src, dst in chunk
+        ]
+        stmt = insert(Relationship)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["source_id", "target_id", "type"],
+            set_={
+                "last_seen_at": stmt.excluded.last_seen_at,
+                "last_seen_run_id": func.coalesce(
+                    stmt.excluded.last_seen_run_id, Relationship.last_seen_run_id
+                ),
+            },
+        ).returning(
+            Relationship.id,
+            Relationship.source_id,
+            Relationship.target_id,
+            Relationship.type,
+            _INSERTED,
         )
-        .on_conflict_do_nothing(index_elements=["source_id", "target_id", "type"])
-        .returning(Relationship.id)
-    )
-    new_id = await db.scalar(stmt)
-    if new_id is not None:
-        return new_id, True
-    row = await db.scalar(
-        select(Relationship)
-        .where(
-            Relationship.source_id == src_id,
-            Relationship.target_id == dst_id,
-            Relationship.type == rel_type,
+        for rel_id, src_id, dst_id, rel_type, inserted in await db.execute(stmt, rows):
+            out[by_ids[(src_id, dst_id, rel_type)]] = (rel_id, bool(inserted))
+    return out
+
+
+async def _insert_observations(db, engagement_id, rows: list[dict], seen: dict) -> None:
+    for i in range(0, len(rows), UPSERT_BATCH):
+        await db.execute(
+            insert(Observation),
+            [
+                {"id": uuid.uuid4(), "engagement_id": engagement_id, **seen, **row}
+                for row in rows[i : i + UPSERT_BATCH]
+            ],
         )
-        .with_for_update()
-    )
-    row.last_seen_at = now
-    row.last_seen_run_id = run_id or row.last_seen_run_id
-    return row.id, False
 
 
 async def _upsert_finding(db, engagement_id, f: dict, entity_id, status, run_id, now):
