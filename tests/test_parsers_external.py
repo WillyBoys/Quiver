@@ -592,7 +592,9 @@ def test_ffuf_recorded_output():
     assert admin["status_code"] == 301 and admin["location"] == APP + "admin/"
     assert admin["ip"] == "203.0.113.10" and admin["found_by"] == "content_discovery"
     assert endpoints[APP + "login"]["content_length"] == 11
-    assert [s["port"] for s in by_type(parsed, "service")] == [8080]
+    # No host-level service: a URL-only scope entry may cover this (step 13b).
+    assert by_type(parsed, "service") == []
+    assert {link.type for link in parsed.links} == {"on_domain"}
     # The off-site redirect is recorded as a host to consider, never followed.
     assert names(parsed) == ["www.example.com", "evil.example.org"]
     assert parsed.notes == {

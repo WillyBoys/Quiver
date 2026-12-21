@@ -6,7 +6,8 @@ The scheduler's playbook loop calls `advance()` for each running run, one transa
   has its unfinished jobs cancelled and ends `cancelled` once they are all final;
 - a run that has not started plans its first stage;
 - otherwise, once every job of the run is final and parsed (follow-up jobs included), the
-  next stage with something to do is planned; after the last one the run is `completed`.
+  next stage with something to do is planned; after the last one the run is reconciled
+  (`quiver.worker.reconcile`) and `completed`.
 
 Jobs waiting for approval or a testing window hold their stage: each run covers the same
 ground, so runs can be compared. The track's playbook (`tracks.external.playbook`) decides
@@ -40,7 +41,7 @@ from quiver.core.models import (
 )
 from quiver.core.policy import ToolRegistry
 from quiver.core.scope import ScopeMode
-from quiver.worker import queue
+from quiver.worker import queue, reconcile
 from quiver.worker.tracks.external.playbook import (
     PLAYBOOK_SETTINGS,
     TLS_PORTS,
@@ -234,6 +235,8 @@ async def finish(db: AsyncSession, run: Run, status: RunStatus, now: datetime, r
     summary["jobs"] = await job_counts(db, run.id)
     if reason:
         summary["reason"] = reason
+    if status is RunStatus.COMPLETED:  # a cancelled run covered only part of the ground
+        summary["changes"] = await reconcile.reconcile(db, run)
     run.summary = summary
     run.status = status
     run.finished_at = now

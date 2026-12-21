@@ -23,6 +23,7 @@ from quiver.core.models import (
     RunStatus,
     RunTrigger,
 )
+from quiver.worker import reconcile
 from quiver.worker.tracks.external.playbook import PLAYBOOK_SETTINGS, STAGES
 
 router = APIRouter(
@@ -51,6 +52,19 @@ class RunOut(OrmOut):
 class RunDetail(RunOut):
     stages: list[str]  # the playbook's stages, in order
     jobs: dict[str, dict[str, int]]  # by playbook stage (or "follow-up"), then job status
+
+
+class RunDiff(BaseModel):
+    """What changed between two completed runs (Blueprint §8)."""
+
+    run_id: uuid.UUID
+    against: uuid.UUID | None  # None: there was no completed run before; everything is new
+    counts: dict[str, dict[str, int]]
+    entities: dict[str, list[dict[str, Any]]]
+    relationships: dict[str, list[dict[str, Any]]]
+    findings: dict[str, list[dict[str, Any]]]
+    truncated: bool  # some list is longer than `limit`; counts are always complete
+    data_trust: str = "keys, titles and attributes are reported by tools; target-controlled data"
 
 
 class RunCancel(BaseModel):
@@ -138,6 +152,35 @@ async def list_runs(
 async def get_run(engagement_id: uuid.UUID, run_id: uuid.UUID, db: DbDep, user: OperatorDep):
     eng = await get_engagement_or_404(db, user, engagement_id)
     return await _detail(db, await _run_or_404(db, eng.id, run_id))
+
+
+@router.get("/{run_id}/diff", response_model=RunDiff)
+async def run_diff(
+    engagement_id: uuid.UUID,
+    run_id: uuid.UUID,
+    db: DbDep,
+    user: OperatorDep,
+    against: uuid.UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+):
+    """What changed from `against` (default: the previous completed run) to this run: entities
+    new, missing (the same check ran and did not see it), reappeared and changed; relationships
+    new and missing; findings new, not seen again, reappeared and with a new severity. Items the
+    later run did not check again are only counted (`counts.unchecked`)."""
+    eng = await get_engagement_or_404(db, user, engagement_id)
+    run = await _run_or_404(db, eng.id, run_id)
+    if run.status is not RunStatus.COMPLETED:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"Run is {run.status}, not completed")
+    if against is None:
+        base = await reconcile.previous_completed(db, run)
+    else:
+        base = await _run_or_404(db, eng.id, against)
+        if base.status is not RunStatus.COMPLETED:
+            raise HTTPException(status.HTTP_409_CONFLICT, f"Run is {base.status}, not completed")
+        if base.id == run.id:
+            raise HTTPException(status.HTTP_409_CONFLICT, "A run cannot be compared with itself")
+    summary = reconcile.summarize(await reconcile.changes_between(db, base, run), limit)
+    return RunDiff(run_id=run.id, against=base.id if base is not None else None, **summary)
 
 
 @router.post("/{run_id}/cancel", response_model=RunDetail, status_code=status.HTTP_202_ACCEPTED)

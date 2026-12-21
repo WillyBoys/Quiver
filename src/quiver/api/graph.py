@@ -18,6 +18,7 @@ from quiver.api.auth import DbDep, OperatorDep, require_operator
 from quiver.api.engagements import OrmOut, get_engagement_or_404
 from quiver.core.models import (
     Entity,
+    EntityStatus,
     Evidence,
     EvidenceKind,
     Finding,
@@ -46,7 +47,7 @@ class EntityOut(OrmOut):
     attributes: dict
     attributes_trust: str = UNTRUSTED
     scope_status: ScopeStatus
-    status: str
+    status: EntityStatus  # "missing": the same check ran again and did not see it
     first_seen_at: datetime
     last_seen_at: datetime
     first_seen_run_id: uuid.UUID | None
@@ -64,6 +65,7 @@ class RelationOut(BaseModel):
     direction: str  # "out" (this entity is the source) or "in"
     other_id: uuid.UUID
     other_key: str
+    status: EntityStatus  # "missing": the same check ran again and did not see it
     last_seen_at: datetime
 
 
@@ -119,6 +121,7 @@ async def list_entities(
     user: OperatorDep,
     type: Annotated[str | None, Query(max_length=50)] = None,
     scope_status: ScopeStatus | None = None,
+    status_: Annotated[EntityStatus | None, Query(alias="status")] = None,
     q: Annotated[str | None, Query(max_length=200, description="substring of the key")] = None,
     limit: Limit = 100,
     offset: Offset = 0,
@@ -129,6 +132,8 @@ async def list_entities(
         where.append(Entity.type == type)
     if scope_status:
         where.append(Entity.scope_status == scope_status)
+    if status_:
+        where.append(Entity.status == status_)
     if q:
         where.append(Entity.key.icontains(q, autoescape=True))
     total = await db.scalar(select(func.count(Entity.id)).where(*where))
@@ -167,6 +172,7 @@ async def get_entity(engagement_id: uuid.UUID, entity_id: uuid.UUID, db: DbDep, 
             direction="out" if rel.source_id == entity.id else "in",
             other_id=rel.target_id if rel.source_id == entity.id else rel.source_id,
             other_key=other_key,
+            status=rel.status,
             last_seen_at=rel.last_seen_at,
         )
         for rel, other_key in rels

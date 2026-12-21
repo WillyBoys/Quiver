@@ -26,6 +26,7 @@ from quiver.core.graph.types import MAX_ATTRIBUTES, EntityType, GraphRegistry, d
 from quiver.core.models import (
     Engagement,
     Entity,
+    EntityStatus,
     Event,
     Evidence,
     EvidenceKind,
@@ -436,6 +437,7 @@ async def _upsert_entities(
                     stmt.excluded.attributes
                 ),
                 "scope_status": stmt.excluded.scope_status,
+                "status": EntityStatus.ACTIVE,  # seen again: no longer missing
                 "last_seen_at": stmt.excluded.last_seen_at,
                 "last_seen_run_id": func.coalesce(
                     stmt.excluded.last_seen_run_id, Entity.last_seen_run_id
@@ -477,6 +479,7 @@ async def _upsert_entity(db, engagement_id, ent: _Ent, status, run_id, now, merg
     )
     row.attributes = merge(row.attributes, ent.attributes)
     row.scope_status = status
+    row.status = EntityStatus.ACTIVE  # seen again: no longer missing
     row.last_seen_at = now
     row.last_seen_run_id = run_id or row.last_seen_run_id
     return row.id, False
@@ -511,6 +514,7 @@ async def _upsert_relationships(
         stmt = stmt.on_conflict_do_update(
             index_elements=["source_id", "target_id", "type"],
             set_={
+                "status": EntityStatus.ACTIVE,
                 "last_seen_at": stmt.excluded.last_seen_at,
                 "last_seen_run_id": func.coalesce(
                     stmt.excluded.last_seen_run_id, Relationship.last_seen_run_id
