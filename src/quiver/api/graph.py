@@ -16,6 +16,7 @@ from sqlalchemy.orm import aliased
 
 from quiver.api.auth import DbDep, OperatorDep, require_operator
 from quiver.api.engagements import OrmOut, get_engagement_or_404
+from quiver.core.graph.query import query_entities
 from quiver.core.models import (
     Entity,
     EntityStatus,
@@ -127,20 +128,17 @@ async def list_entities(
     offset: Offset = 0,
 ):
     eng = await get_engagement_or_404(db, user, engagement_id)
-    where = [Entity.engagement_id == eng.id]
-    if type:
-        where.append(Entity.type == type)
-    if scope_status:
-        where.append(Entity.scope_status == scope_status)
-    if status_:
-        where.append(Entity.status == status_)
-    if q:
-        where.append(Entity.key.icontains(q, autoescape=True))
-    total = await db.scalar(select(func.count(Entity.id)).where(*where))
-    rows = await db.scalars(
-        select(Entity).where(*where).order_by(Entity.type, Entity.key).limit(limit).offset(offset)
+    total, rows = await query_entities(
+        db,
+        eng.id,
+        type=type,
+        scope_status=scope_status,
+        status=status_,
+        q=q,
+        limit=limit,
+        offset=offset,
     )
-    return EntityPage(total=total or 0, items=list(rows))
+    return EntityPage(total=total, items=rows)
 
 
 @router.get("/entities/{entity_id}", response_model=EntityDetail)

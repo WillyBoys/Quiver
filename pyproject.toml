@@ -27,6 +27,16 @@ api = [
     "fastapi>=0.162.0",
     "uvicorn[standard]>=0.54.0",
 ]
+worker = [
+    "httpx2>=2.16.0",
+    "mcp>=1.23",
+    "uvicorn>=0.54.0",
+]
+bridge = [
+    "claude-agent-sdk==0.2.201",
+    "starlette>=1.8.0",
+    "uvicorn>=0.54.0",
+]
 
 [project.scripts]
 quiver-admin = "quiver.cli:main"
@@ -34,7 +44,7 @@ quiver-admin = "quiver.cli:main"
 [dependency-groups]
 dev = [
     # Local development and tests get every service's dependencies.
-    "quiver[api]",
+    "quiver[api,worker,bridge]",
     "httpx2>=2.16.0",
     "pytest",
     "ruff",

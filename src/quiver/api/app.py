@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import quiver
 from quiver.api import (
+    agent_runs,
     approvals,
     auth,
     engagements,
@@ -70,4 +71,5 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tool_settings.router)
     app.include_router(runs.router)
     app.include_router(runs.settings_router)
+    app.include_router(agent_runs.router)
     return app
