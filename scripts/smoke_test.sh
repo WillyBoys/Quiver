@@ -153,6 +153,50 @@ docker compose exec -T executor python -c \
   'import socket; socket.create_connection(("db", 5432), timeout=3)' >/dev/null 2>&1 \
   && fail "executor can reach the database"
 
+# Agents (step 14). http_code <service> <method> <url>: HTTP status of a request made from
+# inside a container (no auth header).
+http_code() {
+  docker compose exec -T "$1" python -c '
+import sys, urllib.error, urllib.request
+req = urllib.request.Request(sys.argv[2], method=sys.argv[1], data=b"{}" if sys.argv[1] == "POST" else None)
+try:
+    print(urllib.request.urlopen(req, timeout=5).status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except OSError as e:
+    print("unreachable")' "$2" "$3"
+}
+CREDENTIAL="$(docker compose exec -T worker python -c \
+  'import json, urllib.request; print(json.load(urllib.request.urlopen("http://bridge:8200/health", timeout=5))["credential"])')" \
+  || fail "worker cannot reach the bridge"
+[ "$(http_code worker POST http://bridge:8200/sessions)" = "401" ] || fail "bridge accepts sessions without the worker token"
+[ "$(http_code bridge POST http://worker:8100/mcp)" = "401" ] || fail "MCP accepts calls without a run token"
+# The bridge holds no Quiver secret but its own, and cannot reach the database or the tools.
+docker compose exec -T bridge sh -c 'ls /run/secrets' | sort | tr '\n' ' ' \
+  | grep -qx 'anthropic_api_key bridge_token claude_oauth_token ' || fail "bridge has unexpected secrets"
+docker compose exec -T bridge python -c \
+  'import socket; socket.create_connection(("db", 5432), timeout=3)' >/dev/null 2>&1 \
+  && fail "bridge can reach the database"
+docker compose exec -T bridge env | grep -qE '^(ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_AUTH_TOKEN)=' \
+  && fail "credential in the bridge's environment"
+[ "$(http_code executor GET http://bridge:8200/health)" = "unreachable" ] || fail "executor can reach the bridge"
+[ "$(http_code executor POST http://worker:8100/mcp)" = "unreachable" ] || fail "executor can reach the worker's MCP"
+# API → worker → bridge. Without a credential (CI) the run fails with the bridge's reason;
+# with one, the smoke test does not start a real (billed) session.
+if [ "$CREDENTIAL" = "missing" ]; then
+  RUN="$(post "/engagements/$ENG_ID/agent-runs" '{"task":"List the in-scope hosts."}' | field '["id"]')" \
+    || fail "agent run not accepted"
+  for _ in $(seq 1 30); do
+    AR="$(curl -s -b "$JAR" "$API/engagements/$ENG_ID/agent-runs/$RUN")"
+    [ "$(echo "$AR" | field '["status"]')" = "failed" ] && break
+    sleep 1
+  done
+  echo "$AR" | field '["error"]' | grep -q "Claude credential not configured" \
+    || fail "agent run did not fail on the missing credential: $AR"
+else
+  echo "Bridge has a credential ($CREDENTIAL): skipping the agent run check."
+fi
+
 cp "$JAR" "$OLD"
 [ "$(status -b "$JAR" -X POST "$API/auth/logout")" = "204" ] || fail "logout failed"
 [ "$(status -b "$OLD" "$API/auth/me")" = "401" ] || fail "session still valid after logout"

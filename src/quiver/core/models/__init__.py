@@ -1,5 +1,6 @@
 """ORM models. Import every model module here so Alembic sees the full metadata."""
 
+from quiver.core.models.agent import FINAL_AGENT_RUN_STATUSES, AgentRun, AgentRunStatus
 from quiver.core.models.auth import AuthSession, Organization, User
 from quiver.core.models.base import Base, IdMixin, OwnedMixin, TimestampMixin
 from quiver.core.models.engagement import (
@@ -40,7 +41,10 @@ from quiver.core.models.graph import (
 )
 
 __all__ = [
+    "FINAL_AGENT_RUN_STATUSES",
     "FINAL_JOB_STATUSES",
+    "AgentRun",
+    "AgentRunStatus",
     "ApprovalRequest",
     "ApprovalStatus",
     "AuthSession",

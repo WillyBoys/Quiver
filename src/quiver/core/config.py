@@ -66,6 +66,18 @@ class Settings(BaseSettings):
     # A dispatched job the executor has not started by then is marked lost.
     dispatch_timeout: int = Field(default=60, ge=5, le=3600)
 
+    # Agents (Blueprint §7). The worker starts sessions on the bridge and serves the agent's
+    # tools over MCP; both talk only on the private `agents` network.
+    bridge_url: str = "http://bridge:8200"
+    bridge_token_file: Path | None = None  # shared with the bridge; authenticates the worker
+    mcp_host: str = "0.0.0.0"  # noqa: S104 - container interface; only the agents network reaches it
+    mcp_port: int = Field(default=8100, ge=1, le=65535)
+    mcp_url: str = "http://worker:8100/mcp"  # how the bridge's agent reaches this worker
+    agent_model: str = "claude-opus-5-5"
+    agent_max_turns: int = Field(default=20, ge=1, le=200)
+    agent_timeout: int = Field(default=900, ge=10, le=4 * 3600)  # seconds per session
+    agent_concurrency: int = Field(default=1, ge=1, le=10)
+
     def db_url(self) -> URL | str:
         if self.database_url is not None:
             return self.database_url.get_secret_value()
@@ -80,6 +92,9 @@ class Settings(BaseSettings):
 
     def secret_key(self) -> SecretStr:
         return read_secret_file(self.secret_key_file, "secret_key")
+
+    def bridge_token(self) -> SecretStr:
+        return read_secret_file(self.bridge_token_file, "bridge_token")
 
 
 @lru_cache
