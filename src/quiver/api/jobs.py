@@ -52,6 +52,7 @@ class JobOut(OrmOut):
     argv: list[str]
     stdin: list[str]
     requester: str
+    run_id: uuid.UUID | None
     status: JobStatus
     reason: str
     defer_until: datetime | None
@@ -112,12 +113,15 @@ async def list_jobs(
     db: DbDep,
     user: OperatorDep,
     status_filter: Annotated[JobStatus | None, Query(alias="status")] = None,
+    run_id: uuid.UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ):
     eng = await get_engagement_or_404(db, user, engagement_id)
     stmt = select(Job).where(Job.engagement_id == eng.id)
     if status_filter is not None:
         stmt = stmt.where(Job.status == status_filter)
+    if run_id is not None:
+        stmt = stmt.where(Job.run_id == run_id)
     rows = await db.scalars(stmt.order_by(Job.created_at.desc(), Job.id).limit(limit))
     return list(rows)
 

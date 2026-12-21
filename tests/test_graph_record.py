@@ -1,13 +1,18 @@
 """Recording into the knowledge graph: identity, sightings, all-or-nothing validation, scope
 status and suggestions, findings with evidence, and runs."""
 
+import asyncio
 import uuid
+from dataclasses import fields
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import create_async_engine
 
+from quiver.core.db import make_sessionmaker
 from quiver.core.graph.record import (
     MAX_EXCERPT,
+    UPSERT_BATCH,
     EvidenceIn,
     FindingIn,
     Link,
@@ -16,6 +21,8 @@ from quiver.core.graph.record import (
     record,
     start_run,
 )
+from quiver.core.graph.types import DOMAIN, EntityType, GraphRegistry
+from quiver.core.graph.types import HOST as HOST_TYPE
 from quiver.core.models import (
     Entity,
     Event,
@@ -294,3 +301,90 @@ def test_runs_start_and_finish(scoped, run_db):
     run_id, status, finished = run_db(go)
     assert status == "completed" and finished is not None
     assert entity(run_db, "host:203.0.113.5").first_seen_run_id == run_id
+
+
+# --- batched writes (step 13a) ----------------------------------------------------------------
+
+
+def test_large_calls_cross_batches_and_resight_in_one_statement(scoped, run_db):
+    n = UPSERT_BATCH + 250
+    names = [Observed("domain", {"name": f"h{i:05d}.example.com", "seen": 1}) for i in range(n)]
+    links = [Link("resolves_to", d, HOST) for d in names]
+    first = rec(run_db, scoped, entities=[*names, HOST], links=links)
+    assert len(first.entities_created) == n + 1 and first.relationships_created == n
+
+    again = [Observed("domain", {"name": f"h{i:05d}.example.com", "port": 2}) for i in range(n)]
+    relinks = [Link("resolves_to", d, HOST) for d in again]
+    second = rec(run_db, scoped, entities=[*again, HOST], links=relinks)
+    assert second.entities_created == [] and len(second.entities_updated) == n + 1
+    assert second.relationships_created == 0 and second.relationships_updated == n
+    # The merge keeps what an earlier sighting reported (shallow, like EntityType.merge).
+    assert entity(run_db, "domain:h01234.example.com").attributes == {
+        "name": "h01234.example.com",
+        "seen": 1,
+        "port": 2,
+    }
+    assert count(run_db, Observation) == 2 * (2 * n + 1)
+
+
+def test_the_same_link_twice_in_one_call_is_one_sighting(scoped, run_db):
+    link = Link("resolves_to", WWW, HOST)
+    result = rec(run_db, scoped, entities=[WWW, HOST], links=[link, link])
+    assert result.relationships_created == 1
+    assert count(run_db, Relationship) == 1
+
+
+def test_one_suggestion_per_value_per_call(scoped, run_db):
+    out = [
+        Observed("host", {"ip": "198.51.100.7"}),
+        Observed("service", {"ip": "198.51.100.7", "port": 80}),
+    ]
+    result = rec(run_db, scoped, entities=out)
+    assert result.suggestions == 1
+    [suggestion] = rows(run_db, ScopeSuggestion)
+    assert suggestion.value == "198.51.100.7" and suggestion.seen_count == 1
+
+
+class KeepFirst(EntityType):
+    @staticmethod
+    def merge(old, new):
+        return {**new, **old}
+
+
+def test_a_type_with_its_own_merge_is_written_row_by_row(scoped, run_db):
+    domain = KeepFirst(**{f.name: getattr(DOMAIN, f.name) for f in fields(DOMAIN)})
+    registry = GraphRegistry([HOST_TYPE, domain])
+    for v in (1, 2):
+        rec(
+            run_db,
+            scoped,
+            entities=[Observed("domain", {"name": "a.example.com", "v": v})],
+            registry=registry,
+        )
+    assert entity(run_db, "domain:a.example.com").attributes["v"] == 1
+
+
+def test_concurrent_writers_on_the_same_keys(scoped, run_db):
+    url = run_db(lambda db: _url(db))
+    names = [Observed("domain", {"name": f"c{i}.example.com"}) for i in range(200)]
+
+    async def writer(sessions, order):
+        async with sessions() as db:
+            await record(db, uuid.UUID(scoped["id"]), source="test", entities=order)
+            await db.commit()
+
+    async def go():
+        engine = create_async_engine(url)
+        try:
+            sessions = make_sessionmaker(engine)
+            await asyncio.gather(*(writer(sessions, names[::step]) for step in (1, -1, 1, -1)))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+    assert count(run_db, Entity) == 200
+    assert count(run_db, Observation) == 800
+
+
+async def _url(db):
+    return db.bind.url.render_as_string(hide_password=False)

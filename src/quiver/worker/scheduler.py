@@ -10,7 +10,8 @@ Every tick, in order:
 
 Separately, the parse loop turns the output of succeeded jobs into graph records (one job per
 transaction). It runs beside the tick, so a large result never holds up gating, and a parser
-failure only marks that job's parse as failed.
+failure only marks that job's parse as failed. A third loop drives runs through the baseline
+playbook's stages (`quiver.worker.playbook`).
 
 Every job is gated immediately before it is handed over, so scope, windows, the kill switch,
 and limits are always current. An approval covers exactly the reasons the operator saw.
@@ -38,6 +39,8 @@ from quiver.core.models import (
     JobStatus,
     Organization,
     ParseStatus,
+    Run,
+    RunStatus,
 )
 from quiver.core.policy import (
     ActionRequest,
@@ -51,7 +54,7 @@ from quiver.core.policy import (
 from quiver.core.policy.providers import ProviderIndex
 from quiver.core.policy.resolve import DnsResolver, Resolver
 from quiver.core.policy.store import gate
-from quiver.worker import handoff, queue
+from quiver.worker import handoff, playbook, queue
 from quiver.worker.parsing import record_parsed
 from quiver.worker.registry import default_parsers, default_registry
 from quiver.worker.tracks.external.parsers import Parsed, Parser
@@ -88,7 +91,11 @@ class Scheduler:
         self._orgs: dict[uuid.UUID, uuid.UUID] = {}
 
     async def run(self, stop: asyncio.Event) -> None:
-        await asyncio.gather(self._loop(stop, self.tick), self._loop(stop, self.parse))
+        await asyncio.gather(
+            self._loop(stop, self.tick),
+            self._loop(stop, self.parse),
+            self._loop(stop, self.playbook),
+        )
 
     async def _loop(self, stop: asyncio.Event, step) -> None:
         while not stop.is_set():
@@ -341,6 +348,60 @@ class Scheduler:
             row.status = ApprovalStatus.EXPIRED
             row.decided_at = now
             row.note = "job cancelled before a decision"
+
+    # --- playbook (its own loop) ----------------------------------------------------------
+
+    async def playbook(self) -> int:
+        """Advance every running run by at most one step, one transaction each. Returns how
+        many runs changed."""
+        changed = 0
+        async with self.sessionmaker() as db:
+            ids = list(await db.scalars(select(Run.id).where(Run.status == RunStatus.RUNNING)))
+        for run_id in ids:
+            async with self.sessionmaker() as db:
+                run = await db.scalar(
+                    select(Run)
+                    .where(Run.id == run_id, Run.status == RunStatus.RUNNING)
+                    .with_for_update(skip_locked=True)
+                )
+                if run is not None and await self._advance(db, run):
+                    changed += 1
+                await db.commit()
+        return changed
+
+    async def _advance(self, db: AsyncSession, run: Run) -> bool:
+        now = self.clock()
+        reason = await playbook.stop_reason(db, run)
+        if reason is not None:
+            for job in await self._locked(
+                db, Job.run_id == run.id, Job.status.not_in(FINAL_JOB_STATUSES)
+            ):
+                await self._cancel(db, job, now, reason)
+            await db.flush()
+            if await db.scalar(
+                select(Job.id)
+                .where(Job.run_id == run.id, Job.status.not_in(FINAL_JOB_STATUSES))
+                .limit(1)
+            ):
+                return False  # running jobs stop through the executor first
+            await playbook.finish(db, run, RunStatus.CANCELLED, now, reason)
+            return True
+        if run.stage is not None and await playbook.unfinished_jobs(db, run.id):
+            return False  # the stage is still working (or waiting for approval / a window)
+        jobs = await playbook.start_next_stage(db, run, self.registry, now)
+        for job in jobs:
+            await self._event(
+                db,
+                job,
+                "job.submitted",
+                f"playbook stage {run.stage}",
+                run_id=str(run.id),
+                argv=job.argv,
+                stdin=job.stdin,
+            )
+        if not jobs:
+            await playbook.finish(db, run, RunStatus.COMPLETED, now, "")
+        return True
 
     # --- parse (its own loop) ---------------------------------------------------------------
 

@@ -77,6 +77,9 @@ class Engagement(IdMixin, TimestampMixin, OwnedMixin, Base):
     # Per-tool settings overrides ({"port_scan": {"max_rate": 100}}); the schema and defaults
     # live with each tool (quiver.core.policy.settings).
     tool_settings: Mapped[dict[str, dict]] = mapped_column(JSONB, default=dict, server_default="{}")
+    # Baseline playbook settings overrides ({"content_discovery": true}); the schema and
+    # defaults live with the track's playbook.
+    playbook_settings: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
     # Bumped on every scope change, so running jobs gated before it are checked again.
     scope_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

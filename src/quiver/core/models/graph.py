@@ -18,6 +18,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -93,9 +94,19 @@ class _Seen:
 
 
 class Run(IdMixin, Base):
-    """One execution of an engagement. Minimal until the playbook (step 13) fills it in."""
+    """One execution of an engagement. The worker drives it through the track's baseline
+    playbook stages (Blueprint §8); the API only records the request."""
 
     __tablename__ = "runs"
+    __table_args__ = (
+        # At most one unfinished run per engagement.
+        Index(
+            "uq_runs_running",
+            "engagement_id",
+            unique=True,
+            postgresql_where=text("status = 'running'"),
+        ),
+    )
 
     engagement_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("engagements.id"), index=True)
     trigger: Mapped[RunTrigger] = mapped_column(_enum(RunTrigger, "run_trigger"))
@@ -105,6 +116,11 @@ class Run(IdMixin, Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     summary: Mapped[dict] = mapped_column(JSONB, default=dict)
+    # The playbook stage in progress (None until the worker starts the run).
+    stage: Mapped[str | None] = mapped_column(String(30))
+    stage_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    requested_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
 
 
 class Entity(_Seen, IdMixin, Base):
